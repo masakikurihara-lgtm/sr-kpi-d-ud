@@ -216,9 +216,9 @@ def scrape_kpi_data(session: requests.Session, month_dt: datetime) -> pd.DataFra
             
         # 見出し（2行見出し含む）を平坦化して列名リストを作る
         header_names = parse_table_headers(table)
-        # 見出しが取れない場合は従来の列順を前提にする
-        if not header_names:
-            header_names = list(CSV_HEADERS)
+        # 見出しが十分に一致しない場合は、見出し対応を使わず列位置で取得する
+        if sum(1 for n in header_names if n in CSV_HEADERS) < 10:
+            header_names = []
         # CSV列名 -> テーブル列インデックス
         col_index = {}
         for idx, name in enumerate(header_names):
@@ -243,10 +243,12 @@ def scrape_kpi_data(session: requests.Session, month_dt: datetime) -> pd.DataFra
             col_data = [c.get_text(separator=' ', strip=True) for c in cols]
 
             def cell(csv_name, default_idx=None):
-                idx = col_index.get(csv_name, default_idx)
-                if idx is None or idx >= len(col_data):
+                idx = col_index.get(csv_name)
+                if idx is not None and idx < len(col_data) and col_data[idx].strip():
+                    return col_data[idx].strip()
+                if default_idx is None or default_idx >= len(col_data):
                     return ""
-                return col_data[idx].strip()
+                return col_data[default_idx].strip()
 
             record["アカウントID"] = cell("アカウントID", 0)
             record["ルームID"] = cell("ルームID", 1)
@@ -266,10 +268,12 @@ def scrape_kpi_data(session: requests.Session, month_dt: datetime) -> pd.DataFra
             record["配信時間(分)"] = parse_live_duration(datetime_duration_str)
             
             # 残りの項目は見出し名で対応付ける（カンマ・ハイフン・ブランクは維持）
-            for csv_name in CSV_HEADERS:
+            for csv_idx, csv_name in enumerate(CSV_HEADERS):
                 if csv_name in ("アカウントID", "ルームID", "配信日時", "配信時間(分)"):
                     continue
-                record[csv_name] = cell(csv_name)
+                # 見出しで対応付けできない場合は従来の列位置で取得する
+                # （配信時間(分)はCSV側で分かれるため、テーブル側は1つ前）
+                record[csv_name] = cell(csv_name, csv_idx - 1)
             
             all_records.append(record)
             
