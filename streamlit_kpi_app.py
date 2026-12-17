@@ -83,6 +83,89 @@ def parse_live_duration(duration_str: str) -> int:
     else:
         return minutes
 
+def _normalize_header(text: str) -> str:
+    """見出し文字列を正規化する（改行・空白・末尾の * を除去）。"""
+    t = re.sub(r'\s+', '', text or '')
+    t = t.replace('▼', '').rstrip('*')
+    return t
+
+# テーブル見出し（正規化後） -> CSV列名
+HEADER_ALIASES = {
+    "アカウントID": "アカウントID",
+    "ルームID": "ルームID",
+    "配信日時【配信時間（分・秒）】": "配信日時",
+    "連続配信日数": "連続配信日数",
+    "ルーム名": "ルーム名",
+    "合計視聴数": "合計視聴数",
+    "視聴会員数": "視聴会員数",
+    "アクション会員数": "アクション会員数",
+    "SPギフト使用会員率": "SPギフト使用会員率",
+    "初ルーム来訪者数": "初ルーム来訪者数",
+    "初SR来訪者数": "初SR来訪者数",
+    "短時間滞在者数": "短時間滞在者数",
+    "ルームレベル": "ルームレベル",
+    "フォロワー数": "フォロワー数",
+    "フォロワー増減数": "フォロワー増減数",
+    "Post人数": "Post人数",
+    "獲得支援point": "獲得支援point",
+    "コメント数": "コメント数",
+    "コメント人数": "コメント人数",
+    "初コメント人数": "初コメント人数",
+    "ギフト数": "ギフト数",
+    "ギフト人数": "ギフト人数",
+    "初ギフト人数": "初ギフト人数",
+    "期限あり/期限なしSGのギフティング数": "期限あり/期限なしSGのギフティング数",
+    "期限あり/期限なしSGのギフティング人数": "期限あり/期限なしSGのギフティング人数",
+    "期限あり/期限なしSG総額": "期限あり/期限なしSG総額",
+    "2023年9月以前のおまけ分(無償SGRS外)": "2023年9月以前のおまけ分(無償SG RS外)",
+    "プレビュー表示回数": "プレビュー表示回数",
+    "プレビュー表示ユーザー数": "プレビュー表示ユーザー数",
+    "平均視聴時間(分)": "平均視聴時間(分)",
+}
+
+def parse_table_headers(table) -> list:
+    """
+    thead（2行見出し・colspan含む）を平坦化し、データ列順のCSV列名リストを返す。
+    入室経路別内訳(%) の子項目は「入室経路別内訳(%)_フォロー」のように結合する。
+    未知の見出しは正規化した文字列のまま返す（CSV側で無視される）。
+    """
+    if table is None:
+        return []
+    thead = table.find('thead')
+    if thead is None:
+        return []
+    header_rows = thead.find_all('tr')
+    if not header_rows:
+        return []
+
+    # 1行目の見出しを colspan 分展開する
+    expanded = []  # (正規化見出し, rowspan)
+    for th in header_rows[0].find_all('th'):
+        name = _normalize_header(th.get_text(separator='', strip=True))
+        colspan = int(th.get('colspan', 1) or 1)
+        rowspan = int(th.get('rowspan', 1) or 1)
+        for _ in range(colspan):
+            expanded.append((name, rowspan))
+
+    # 2行目（子項目）を、rowspan=1 の位置に順に当てはめる
+    child_names = []
+    if len(header_rows) > 1:
+        child_names = [
+            _normalize_header(th.get_text(separator='', strip=True))
+            for th in header_rows[1].find_all('th')
+        ]
+    result = []
+    child_idx = 0
+    for name, rowspan in expanded:
+        if rowspan >= 2 or child_idx >= len(child_names):
+            result.append(HEADER_ALIASES.get(name, name))
+        else:
+            child = child_names[child_idx]
+            child_idx += 1
+            result.append(f"{name}_{child}")
+    return result
+
+
 def scrape_kpi_data(session: requests.Session, month_dt: datetime) -> pd.DataFrame:
     """
     指定された月のライブKPIデータをスクレイピングし、配信時間(分)以外は全て文字列として保持します。
@@ -103,7 +186,13 @@ def scrape_kpi_data(session: requests.Session, month_dt: datetime) -> pd.DataFra
         "Post人数", "獲得支援point", "コメント数", "コメント人数", "初コメント人数", "ギフト数",
         "ギフト人数", "初ギフト人数", "期限あり/期限なしSGのギフティング数", 
         "期限あり/期限なしSGのギフティング人数", "期限あり/期限なしSG総額", 
-        "2023年9月以前のおまけ分(無償SG RS外)"
+        "2023年9月以前のおまけ分(無償SG RS外)",
+        # 2026/12追加項目（既存列の並びは維持し、末尾に追加）
+        "プレビュー表示回数", "プレビュー表示ユーザー数", "平均視聴時間(分)",
+        "入室経路別内訳(%)_フォロー", "入室経路別内訳(%)_URL直入室",
+        "入室経路別内訳(%)_TOPのカテゴリ", "入室経路別内訳(%)_ジャンルタブ",
+        "入室経路別内訳(%)_ルーム内遷移", "入室経路別内訳(%)_配信後の自動遷移",
+        "入室経路別内訳(%)_push通知", "入室経路別内訳(%)_その他"
     ]
 
     for page in range(1, MAX_PAGES + 1):
@@ -119,51 +208,68 @@ def scrape_kpi_data(session: requests.Session, month_dt: datetime) -> pd.DataFra
         
         soup = BeautifulSoup(response.content, 'html.parser')
         
-        table_body = soup.find('table', {'class': 'table-striped'}).find('tbody')
+        table = soup.find('table', {'class': 'table-striped'})
+        table_body = table.find('tbody') if table else None
         if not table_body:
             st.info(f"ページ {page}: 配信データが存在しないため、スクレイピングを終了します。")
             break
             
+        # 見出し（2行見出し含む）を平坦化して列名リストを作る
+        header_names = parse_table_headers(table)
+        # 見出しが取れない場合は従来の列順を前提にする
+        if not header_names:
+            header_names = list(CSV_HEADERS)
+        # CSV列名 -> テーブル列インデックス
+        col_index = {}
+        for idx, name in enumerate(header_names):
+            if name in CSV_HEADERS and name not in col_index:
+                col_index[name] = idx
+
         rows = table_body.find_all('tr')
         
         data_found = False
         for row in rows:
             cols = row.find_all('td', {'class': 'delim'})
-            if len(cols) != 27:
+            if not cols:
+                continue
+            # 必須列（アカウントID/ルームID/配信日時）が取れる行だけを対象にする
+            if len(cols) <= max(col_index.get("アカウントID", 0),
+                                 col_index.get("ルームID", 1),
+                                 col_index.get("配信日時", 2)):
                 continue
             
             data_found = True
-            record = {}
+            record = {h: "" for h in CSV_HEADERS}
             col_data = [c.get_text(separator=' ', strip=True) for c in cols]
-            
-            # 0. アカウントID, 1. ルームID
-            record[CSV_HEADERS[0]] = col_data[0].strip()
-            record[CSV_HEADERS[1]] = col_data[1].strip()
-            
-            # 2. 配信日時【配信時間（分・秒）】の処理
-            datetime_duration_str = col_data[2].strip() 
+
+            def cell(csv_name, default_idx=None):
+                idx = col_index.get(csv_name, default_idx)
+                if idx is None or idx >= len(col_data):
+                    return ""
+                return col_data[idx].strip()
+
+            record["アカウントID"] = cell("アカウントID", 0)
+            record["ルームID"] = cell("ルームID", 1)
+
+            # 配信日時【配信時間（分・秒）】の処理
+            datetime_duration_str = cell("配信日時", 2)
             
             # 配信日時 (開始時刻) の抽出と形式変換 (YYYY/MM/DD HH:MM:SS)
             datetime_match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', datetime_duration_str)
             if datetime_match:
                 start_datetime = datetime.strptime(datetime_match.group(1), '%Y-%m-%d %H:%M:%S')
-                record[CSV_HEADERS[2]] = start_datetime.strftime('%Y/%m/%d %H:%M:%S')
+                record["配信日時"] = start_datetime.strftime('%Y/%m/%d %H:%M:%S')
             else:
-                record[CSV_HEADERS[2]] = ""
+                record["配信日時"] = ""
             
             # 配信時間(分) の抽出と繰り上げ (数値として保持)
-            record[CSV_HEADERS[3]] = parse_live_duration(datetime_duration_str)
+            record["配信時間(分)"] = parse_live_duration(datetime_duration_str)
             
-            # 4. 連続配信日数 から 26. 2023年9月以前のおまけ分(無償SG RS外) までの処理
-            for i in range(3, len(col_data)):
-                csv_col_index = i + 1
-                value = col_data[i]
-                
-                # HTMLから取得した値の周囲の空白を削除
-                value = value.strip()
-                
-                # ★★★ 修正済み: カンマ、ハイフン、ブランクを維持するため、ここでは一切のクリーニングを行わない ★★★
-                record[CSV_HEADERS[csv_col_index]] = value
+            # 残りの項目は見出し名で対応付ける（カンマ・ハイフン・ブランクは維持）
+            for csv_name in CSV_HEADERS:
+                if csv_name in ("アカウントID", "ルームID", "配信日時", "配信時間(分)"):
+                    continue
+                record[csv_name] = cell(csv_name)
             
             all_records.append(record)
             
@@ -205,9 +311,17 @@ def process_kpi_data(df: pd.DataFrame) -> pd.DataFrame:
         "Post人数", "獲得支援point", "コメント数", "コメント人数", "初コメント人数", "ギフト数",
         "ギフト人数", "初ギフト人数", "期限あり/期限なしSGのギフティング数", 
         "期限あり/期限なしSGのギフティング人数", "期限あり/期限なしSG総額", 
-        "2023年9月以前のおまけ分(無償SG RS外)"
+        "2023年9月以前のおまけ分(無償SG RS外)",
+        "プレビュー表示回数", "プレビュー表示ユーザー数", "平均視聴時間(分)",
+        "入室経路別内訳(%)_フォロー", "入室経路別内訳(%)_URL直入室",
+        "入室経路別内訳(%)_TOPのカテゴリ", "入室経路別内訳(%)_ジャンルタブ",
+        "入室経路別内訳(%)_ルーム内遷移", "入室経路別内訳(%)_配信後の自動遷移",
+        "入室経路別内訳(%)_push通知", "入室経路別内訳(%)_その他"
     ]
-    
+    # 旧形式データ等で不足する列は空文字で補う
+    for col in final_cols:
+        if col not in df.columns:
+            df[col] = ""
     df_final = df[final_cols].copy()
     
     # すべての文字列カラムについて、両端のスペースを確実に削除
